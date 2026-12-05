@@ -1,6 +1,7 @@
 //! Projects: persistence (projects.json), Nginx vhost generation and the create/delete/toggle workflows.
 
 pub mod nginx;
+pub mod apache;
 
 use crate::cert;
 use crate::config::{Config, PHP_VERSIONS};
@@ -443,16 +444,93 @@ async fn finish_create(
     Ok(())
 }
 
-/// Writes or removes the vhost depending on `enabled`, ensures the PHP container runs, reloads Nginx.
+async fn reload_apache_config(cfg: &Config, docker: &DockerClient, list: &[Project], modules: &apache::Modules) -> AppResult<()> {
+    let path = cfg.data_dir.join("apache").join("httpd.conf");
+    let previous = std::fs::read(&path).ok();
+    apache::write(cfg, list, modules)?;
+    if let Err(error) = docker.reload_apache().await {
+        if let Some(previous) = previous {
+            std::fs::write(&path, previous)?;
+            if let Err(rollback) = docker.reload_apache().await {
+                return Err(AppError::Internal(anyhow::anyhow!("Apache update failed: {error:#}; rollback failed: {rollback:#}")));
+            }
+        }
+        return Err(error.into());
+    }
+    Ok(())
+}
+
+pub async fn set_apache_modules(cfg: &Config, docker: &DockerClient, modules: &apache::Modules, log: &JobLog) -> AppResult<()> {
+    docker.ensure_infra(cfg, log).await?;
+    let old = apache::load_modules(cfg)?;
+    let projects = load(cfg)?;
+    reload_apache_config(cfg, docker, &projects, modules).await?;
+    if let Err(error) = apache::save_modules(cfg, modules) {
+        reload_apache_config(cfg, docker, &projects, &old).await?;
+        return Err(error.into());
+    }
+    log.push("Apache modules updated.");
+    Ok(())
+}
+
+/// Switch existing Nginx vhosts to Apache only after the new server is running.
+pub async fn migrate_proxy(cfg: &Config, docker: &DockerClient, list: &[Project], log: &JobLog) -> AppResult<()> {
+    let dir = cfg.nginx_conf_dir();
+    std::fs::create_dir_all(&dir)?;
+    let mut previous = Vec::new();
+    for p in list.iter().filter(|p| p.enabled) {
+        let file = dir.join(format!("{}.conf", p.name));
+        let rendered = nginx::render_vhost(p, p.ssl && cert::exists(&cfg.certs_dir(), &p.domain));
+        let old = match std::fs::read(&file) {
+            Ok(data) => Some(data),
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => None,
+            Err(e) => return Err(e.into()),
+        };
+        if old.as_deref() != Some(rendered.as_bytes()) {
+            previous.push((file, old, rendered));
+        }
+    }
+    if previous.is_empty() { return Ok(()); }
+    log.push("==> Migrating site routing to Apache");
+    let update: AppResult<()> = async {
+        for (file, _, rendered) in &previous {
+            std::fs::write(file, rendered)?;
+        }
+        docker.reload_proxy().await?;
+        Ok(())
+    }.await;
+    if let Err(error) = update {
+        for (file, old, _) in &previous {
+            match old {
+                Some(data) => std::fs::write(file, data)?,
+                None if file.exists() => std::fs::remove_file(file)?,
+                None => {}
+            }
+        }
+        if let Err(rollback) = docker.reload_proxy().await {
+            return Err(AppError::Internal(anyhow::anyhow!("proxy migration failed: {error}; rollback failed: {rollback:#}")));
+        }
+        return Err(error);
+    }
+    Ok(())
+}
+
+/// Writes or removes the vhost depending on `enabled`, ensures PHP runs, and reloads both servers.
 pub async fn apply_vhost(cfg: &Config, docker: &DockerClient, p: &Project, log: &JobLog) -> AppResult<()> {
     let conf_dir = cfg.nginx_conf_dir();
     std::fs::create_dir_all(&conf_dir)?;
     let file = conf_dir.join(format!("{}.conf", p.name));
+    let mut list = load(cfg)?;
+    list.retain(|other| other.name != p.name);
+    list.push(p.clone());
+    if p.enabled {
+        docker.ensure_php(cfg, &p.php_version, log).await?;
+    }
+    reload_apache_config(cfg, docker, &list, &apache::load_modules(cfg)?).await?;
     if p.enabled {
         log.push("==> Writing Nginx configuration");
         let have_cert = p.ssl && cert::exists(&cfg.certs_dir(), &p.domain);
         std::fs::write(&file, nginx::render_vhost(p, have_cert))?;
-        docker.ensure_php(cfg, &p.php_version, log).await?;
     } else if file.exists() {
         log.push("Removing Nginx configuration...");
         std::fs::remove_file(&file)?;
@@ -501,6 +579,86 @@ pub async fn set_php_version(cfg: &Config, docker: &DockerClient, name: &str, ve
     Ok(p)
 }
 
+fn location_for_project(cfg: &Config, projects: &[Project], name: &str, path: &str) -> AppResult<Option<String>> {
+    let path = path.trim();
+    validate_folder_path(path)?;
+    let canonical = std::fs::canonicalize(path)
+        .map_err(|e| AppError::BadRequest(format!("cannot access folder {path}: {e}")))?;
+    if !canonical.is_dir() {
+        return Err(AppError::BadRequest("project location must be an existing folder".into()));
+    }
+    let project = projects.iter().find(|p| p.name == name)
+        .ok_or_else(|| AppError::NotFound("project not found".into()))?;
+    for p in projects {
+        if p.name != name {
+            let other = site_path(cfg, p);
+            if other.exists() && std::fs::canonicalize(&other)? == canonical {
+                return Err(AppError::Conflict(format!("project \"{}\" already uses this folder", p.name)));
+            }
+        }
+    }
+    if !canonical.join(&project.docroot).is_dir() {
+        return Err(AppError::BadRequest("the project's document root does not exist in this folder".into()));
+    }
+    let default = cfg.sites_dir.join(name);
+    Ok(if default.exists() && std::fs::canonicalize(default)? == canonical {
+        None
+    } else {
+        Some(path.to_string())
+    })
+}
+
+/// Changes only the reference to an existing project folder, never its contents.
+pub async fn set_location(cfg: &Config, docker: &DockerClient, name: &str, path: &str, log: &JobLog) -> AppResult<()> {
+    let old = load(cfg)?;
+    let location = location_for_project(cfg, &old, name, path)?;
+    let mut updated = old.clone();
+    let index = updated.iter().position(|p| p.name == name)
+        .ok_or_else(|| AppError::NotFound("project not found".into()))?;
+    let project = &mut updated[index];
+    project.custom_path = location;
+    if project.custom_path == old[index].custom_path {
+        log.push("Project already uses this location.");
+        return Ok(());
+    }
+    let project = project.clone();
+    let mut running_versions = Vec::new();
+    for version in PHP_VERSIONS {
+        if docker.status(&crate::config::php_container(version)).await.running {
+            running_versions.push(version);
+        }
+    }
+    save(cfg, &updated)?;
+    let result: AppResult<()> = async {
+        docker.ensure_infra(cfg, log).await?;
+        for version in &running_versions {
+            docker.ensure_php(cfg, version, log).await?;
+        }
+        apply_vhost(cfg, docker, &project, log).await?;
+        Ok(())
+    }.await;
+    if let Err(error) = result {
+        log.push(format!("Location update failed: {error}. Restoring previous configuration..."));
+        let rollback: AppResult<()> = async {
+            save(cfg, &old)?;
+            docker.ensure_infra(cfg, log).await?;
+            for version in &running_versions {
+                docker.ensure_php(cfg, version, log).await?;
+            }
+            apply_vhost(cfg, docker, &old[index], log).await?;
+            Ok(())
+        }.await;
+        if let Err(rollback_error) = rollback {
+            return Err(AppError::Internal(anyhow::anyhow!("location update failed: {error}; rollback failed: {rollback_error}")));
+        }
+        return Err(error);
+    }
+    crate::git::forget(&site_path(cfg, &old[index]));
+    crate::git::forget(&site_path(cfg, &project));
+    log.push("Project location updated. No files were moved.");
+    Ok(())
+}
+
 pub async fn delete(cfg: &Config, docker: &DockerClient, name: &str, log: &JobLog) -> AppResult<()> {
     let mut projects = load(cfg)?;
     let idx = projects.iter().position(|p| p.name == name).ok_or_else(|| AppError::NotFound("project not found".into()))?;
@@ -522,4 +680,49 @@ pub async fn delete(cfg: &Config, docker: &DockerClient, name: &str, log: &JobLo
     .map_err(anyhow::Error::from)??;
     log.push("Project removed. Site files were kept on disk.");
     Ok(())
+}
+
+#[cfg(test)]
+mod location_tests {
+    use super::*;
+    use std::path::PathBuf;
+
+    fn project(name: &str, docroot: &str) -> Project {
+        Project {
+            name: name.into(),
+            domain: format!("{name}.test"),
+            php_version: "8.3".into(),
+            db_name: None,
+            docroot: docroot.into(),
+            ssl: false,
+            enabled: true,
+            custom_path: None,
+        }
+    }
+
+    #[test]
+    fn location_validation_preserves_existing_folders() {
+        let temp = tempfile::tempdir().unwrap();
+        let cfg = Config {
+            port: 9000,
+            data_dir: temp.path().join("data"),
+            sites_dir: temp.path().join("sites"),
+            hosts_path: PathBuf::from("hosts"),
+        };
+        let original = cfg.sites_dir.join("site");
+        let other = cfg.sites_dir.join("other");
+        let replacement = temp.path().join("new location");
+        for dir in [&original, &other, &replacement] {
+            std::fs::create_dir_all(dir.join("public")).unwrap();
+        }
+        std::fs::write(original.join("keep.txt"), "keep").unwrap();
+        let projects = vec![project("site", "public"), project("other", "public")];
+        assert!(location_for_project(&cfg, &projects, "site", original.to_str().unwrap()).unwrap().is_none());
+        assert!(location_for_project(&cfg, &projects, "site", replacement.to_str().unwrap()).unwrap().is_some());
+        assert!(matches!(location_for_project(&cfg, &projects, "site", other.to_str().unwrap()), Err(AppError::Conflict(_))));
+        assert!(location_for_project(&cfg, &projects, "site", temp.path().to_str().unwrap()).is_err());
+        assert!(location_for_project(&cfg, &projects, "site", "relative").is_err());
+        assert!(location_for_project(&cfg, &projects, "missing", replacement.to_str().unwrap()).is_err());
+        assert_eq!(std::fs::read_to_string(original.join("keep.txt")).unwrap(), "keep");
+    }
 }

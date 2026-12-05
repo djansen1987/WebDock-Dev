@@ -2,7 +2,7 @@
 //!
 //! Component ids equal the docker compose service names (`proxy`, `mariadb`, `phpmyadmin`, `php83`, ...).
 
-use crate::config::{php_container, Config, DB_CONTAINER, PHP_VERSIONS, PMA_CONTAINER, PROXY_CONTAINER};
+use crate::config::{php_container, Config, APACHE_CONTAINER, DB_CONTAINER, PHP_VERSIONS, PMA_CONTAINER, PROXY_CONTAINER};
 use crate::docker::{self, DockerClient};
 use crate::error::{AppError, AppResult};
 use crate::jobs::JobLog;
@@ -71,6 +71,7 @@ struct Spec {
 fn specs() -> Vec<Spec> {
     let mut v = vec![
         Spec { id: "proxy".into(), name: "Nginx proxy".into(), container: PROXY_CONTAINER.into(), product: "nginx", env_key: "NGINX_VERSION", base_image: None },
+        Spec { id: "apache".into(), name: "Apache".into(), container: APACHE_CONTAINER.into(), product: "apache", env_key: "HTTPD_VERSION", base_image: None },
         Spec { id: "mariadb".into(), name: "MariaDB".into(), container: DB_CONTAINER.into(), product: "mariadb", env_key: "MARIADB_VERSION", base_image: None },
         Spec { id: "phpmyadmin".into(), name: "phpMyAdmin".into(), container: PMA_CONTAINER.into(), product: "phpmyadmin", env_key: "VERSION", base_image: None },
     ];
@@ -345,6 +346,10 @@ pub async fn apply(cfg: &Config, docker: &DockerClient, ids: &[String], log: &Jo
     args.extend(selected.iter().map(|s| s.as_str()));
     docker::compose(cfg, &args, log).await?;
 
+    if docker.status(APACHE_CONTAINER).await.running {
+        log.push("Reloading Apache...");
+        docker.reload_apache().await?;
+    }
     if docker.status(PROXY_CONTAINER).await.running {
         log.push("Reloading proxy...");
         docker.reload_proxy().await?;

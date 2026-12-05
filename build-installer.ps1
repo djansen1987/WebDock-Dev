@@ -1,9 +1,14 @@
-# Builds the release binary and the Windows installer (dist\WebDockDev-Setup.exe).
+# Builds a versioned release binary and Windows installer.
 $ErrorActionPreference = 'Stop'
 Set-Location $PSScriptRoot
 
 cargo build --release
 if ($LASTEXITCODE -ne 0) { throw 'cargo build failed' }
+$version = (cargo metadata --no-deps --format-version 1 | ConvertFrom-Json).packages |
+    Where-Object { $_.name -eq 'webdock-dev' } | Select-Object -ExpandProperty version
+if (-not $version) { throw 'Could not determine package version' }
+New-Item -ItemType Directory -Force -Path "$PSScriptRoot\dist" | Out-Null
+Copy-Item "$PSScriptRoot\target\release\webdock-dev.exe" "$PSScriptRoot\dist\WebDock-Dev-$version.exe"
 
 $iscc = (Get-Command iscc -ErrorAction SilentlyContinue).Source
 if (-not $iscc) {
@@ -15,6 +20,7 @@ if (-not $iscc) {
 }
 if (-not $iscc) { throw 'Inno Setup 6 not found. Install it with: winget install JRSoftware.InnoSetup' }
 
-& $iscc installer\setup.iss
+& $iscc "/DAppVersion=$version" installer\setup.iss
 if ($LASTEXITCODE -ne 0) { throw 'Inno Setup compile failed' }
-Write-Host "Installer: $PSScriptRoot\dist\WebDockDev-Setup.exe"
+Write-Host "Application: $PSScriptRoot\dist\WebDock-Dev-$version.exe"
+Write-Host "Installer: $PSScriptRoot\dist\WebDock-Dev-Setup-$version.exe"

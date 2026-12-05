@@ -4,6 +4,7 @@
 use anyhow::{bail, Context, Result};
 use std::path::{Path, PathBuf};
 use std::process::Command;
+pub mod share;
 
 pub fn cert_paths(dir: &Path, domain: &str) -> (PathBuf, PathBuf) {
     (dir.join(format!("{domain}.pem")), dir.join(format!("{domain}-key.pem")))

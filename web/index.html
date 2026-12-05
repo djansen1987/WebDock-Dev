@@ -128,6 +128,52 @@
     </section>
 
     <section data-tab="system" class="hidden space-y-6">
+      <div class="card space-y-3 p-4">
+        <h2 class="text-lg font-semibold">Local network access</h2>
+        <p class="text-sm text-slate-400">Allow other devices on your local network to open your websites. The dashboard, database and phpMyAdmin remain local. Sites may expose development data.</p>
+        <form id="network-form" class="space-y-3">
+          <label class="flex items-center gap-2 text-sm"><input type="checkbox" id="network-enabled"> Allow website access from the local network</label>
+          <p class="text-xs text-slate-400">Windows Firewall permits TCP ports 80 and 443 from the local subnet on private and domain networks only. Administrator approval is required. DNS and HTTPS trust must be configured on the other device. No router port forwarding is needed.</p>
+          <button type="submit" class="btn btn-primary">Save network settings</button>
+        </form>
+        <p id="network-status" class="text-xs text-slate-400"></p>
+        <p id="network-error" class="hidden text-sm text-red-400"></p>
+      </div>
+      <div class="card space-y-3 p-4">
+        <h2 class="text-lg font-semibold">Share root certificate</h2>
+        <p class="text-sm text-slate-400">Create a temporary link for another device to download the public mkcert root certificate. Local network access and mkcert must be enabled first. The link expires after one hour.</p>
+        <p class="text-sm text-amber-300">The transfer page uses HTTP. Before trusting the certificate, independently compare its SHA-256 fingerprint on the device with the fingerprint shown here. Never install it if you cannot verify it.</p>
+        <form id="cert-share-form" class="flex flex-wrap items-end gap-2">
+          <label class="block text-sm">This computer's local IPv4 address
+            <input id="cert-share-ip" required placeholder="192.168.1.10" class="mt-1 block rounded bg-slate-900 p-2 ring-1 ring-slate-600">
+          </label>
+          <button type="submit" id="cert-share-create" class="btn btn-primary">Create link</button>
+        </form>
+        <p id="cert-share-error" class="hidden text-sm text-red-400"></p>
+        <div id="cert-share-result" class="hidden space-y-3">
+          <img id="cert-share-qr" width="256" height="256" alt="QR code for the certificate download page" class="rounded bg-white p-2">
+          <p class="text-sm">Link: <a id="cert-share-url" class="break-all text-sky-400 underline" target="_blank" rel="noopener noreferrer"></a></p>
+          <p id="cert-share-expires" class="text-sm text-slate-400"></p>
+          <p class="text-sm">Verify this SHA-256 fingerprint on the other device:</p>
+          <p id="cert-share-fingerprint" class="break-all font-mono text-sm"></p>
+          <button type="button" id="cert-share-revoke" class="btn btn-ghost">Revoke link</button>
+        </div>
+      </div>
+      <div class="card space-y-3 p-4">
+        <h2 class="text-lg font-semibold">Apache modules</h2>
+        <p class="text-sm text-slate-400">These settings apply to all sites. Disabling a module may break sites that use its directives in .htaccess. Rewrite is enabled by default.</p>
+        <form id="apache-modules" class="space-y-3">
+          <div class="flex flex-wrap gap-4">
+            <label><input type="checkbox" name="rewrite"> Rewrite</label>
+            <label><input type="checkbox" name="headers"> Headers</label>
+            <label><input type="checkbox" name="expires"> Expires</label>
+            <label><input type="checkbox" name="deflate"> Deflate</label>
+            <label><input type="checkbox" name="include"> Include</label>
+          </div>
+          <button type="submit" class="btn btn-primary">Save modules</button>
+        </form>
+        <p id="apache-modules-error" class="hidden text-sm text-red-400"></p>
+      </div>
       <div class="space-y-3">
         <div class="flex flex-wrap items-center justify-between gap-2">
           <div>
@@ -146,7 +192,7 @@
             <tbody id="backups"></tbody>
           </table>
         </div>
-        <p class="text-xs text-slate-400">A backup contains your project list and certificates. Hosts entries and Nginx configuration are rebuilt when you restore. Site files and databases are not included.</p>
+        <p class="text-xs text-slate-400">A backup contains your project list, Apache module settings and certificates. Hosts entries and web-server configuration are rebuilt when you restore. Site files and databases are not included.</p>
       </div>
 
       <div class="space-y-3">
@@ -180,11 +226,35 @@
     <div class="space-y-4 p-6">
       <div class="flex items-start justify-between gap-3">
         <div class="min-w-0">
-          <h3 class="text-lg font-semibold">Git: <span id="git-project"></span></h3>
-          <p id="git-summary" class="truncate text-sm text-slate-400"></p>
+          <h3 class="text-lg font-semibold">Site: <span id="git-project"></span></h3>
         </div>
         <button type="button" id="git-close" class="btn hover:bg-slate-700">Close</button>
       </div>
+      <div class="flex gap-2" role="tablist" aria-label="Site details">
+        <button type="button" id="site-tab-details" class="btn hover:bg-slate-700" role="tab" aria-selected="true">Details</button>
+        <button type="button" id="site-tab-git" class="btn hover:bg-slate-700" role="tab" aria-selected="false">Git</button>
+      </div>
+      <div id="site-details" class="space-y-4">
+        <dl id="site-info" class="grid grid-cols-2 gap-2 text-sm"></dl>
+        <label class="block text-sm">PHP version
+          <select id="site-php" class="mt-1 w-full rounded bg-slate-900 p-2 ring-1 ring-slate-600"></select>
+        </label>
+        <form id="site-location-form" class="space-y-2">
+          <label class="block text-sm">Project location
+            <span class="mt-1 flex gap-2"><input id="site-location" required class="w-full rounded bg-slate-900 p-2 ring-1 ring-slate-600"><button type="button" id="site-location-browse" class="btn hover:bg-slate-700">Browse…</button></span>
+          </label>
+          <p class="text-xs text-slate-400">Choose an existing folder. Files will not be moved or copied.</p>
+          <button type="submit" class="btn btn-primary">Change location</button>
+        </form>
+        <div class="flex flex-wrap gap-2">
+          <button type="button" id="site-database" class="btn hover:bg-slate-700">Database / import SQL</button>
+          <button type="button" id="site-delete" class="btn hover:bg-slate-700">Delete project</button>
+        </div>
+      </div>
+      <div id="site-git" class="hidden space-y-4">
+      <p id="git-summary" class="truncate text-sm text-slate-400"></p>
+      <p id="git-unavailable" class="hidden text-sm text-slate-400">This project folder is not a Git repository.</p>
+      <div id="git-controls" class="space-y-4">
       <div class="flex flex-wrap gap-2">
         <button type="button" id="git-refresh" class="btn hover:bg-slate-700">Refresh</button>
         <button type="button" id="git-fetch" class="btn hover:bg-slate-700">Fetch</button>
@@ -200,6 +270,8 @@
       <div class="flex justify-end gap-2">
         <button type="button" id="git-commit" class="btn btn-success">Commit</button>
         <button type="button" id="git-commit-push" class="btn btn-primary">Commit &amp; Push</button>
+      </div>
+      </div>
       </div>
     </div>
   </dialog>
@@ -251,6 +323,7 @@
       <label class="block text-sm">Name
         <input name="name" required pattern="[a-z0-9\-]+" placeholder="my-site" class="mt-1 w-full rounded bg-slate-900 p-2 ring-1 ring-slate-600">
       </label>
+      <p id="wizard-destination" class="break-all text-xs text-slate-400"></p>
       <label class="block text-sm">Domain
         <input name="domain" placeholder="my-site.test" class="mt-1 w-full rounded bg-slate-900 p-2 ring-1 ring-slate-600">
       </label>

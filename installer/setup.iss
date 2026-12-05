@@ -3,7 +3,9 @@
 
 #define AppName "WebDock Dev"
 #define AppExe "webdock-dev.exe"
-#define AppVersion "0.1.0"
+#ifndef AppVersion
+  #define AppVersion "0.1.3"
+#endif
 
 [Setup]
 AppId={{6F2B5C7E-3B0F-4C57-9A5E-4E0A1B7D2C11}
@@ -15,7 +17,7 @@ DefaultGroupName={#AppName}
 DisableProgramGroupPage=yes
 PrivilegesRequired=lowest
 OutputDir=..\dist
-OutputBaseFilename=WebDockDev-Setup
+OutputBaseFilename=WebDock-Dev-Setup-{#AppVersion}
 SetupIconFile=..\assets\app.ico
 UninstallDisplayIcon={app}\{#AppExe}
 Compression=lzma2
@@ -81,7 +83,13 @@ var
 begin
   Dflt := ExpandConstant('{userdocs}\WebDockDev\sites');
   if LoadStringFromFile(ExpandConstant('{localappdata}\WebDockDev\sites_dir.txt'), Existing) then
-    if Trim(String(Existing)) <> '' then Dflt := Trim(String(Existing));
+    if Trim(String(Existing)) <> '' then
+    begin
+      if Copy(Existing, 1, 3) = #$EF#$BB#$BF then
+        Dflt := Trim(Utf8Decode(Copy(Existing, 4, Length(Existing))))
+      else
+        Dflt := Trim(String(Existing));
+    end;
   SitesPage := CreateInputDirPage(wpSelectDir, 'Website folder',
     'Where should your websites be stored?',
     'Each project gets its own sub-folder here. You can change this location now; it can be any folder on your PC.',
@@ -137,7 +145,8 @@ begin
     Dir := ExpandConstant('{localappdata}\WebDockDev');
     ForceDirectories(Dir);
     ForceDirectories(SitesPage.Values[0]);
-    SaveStringToFile(Dir + '\sites_dir.txt', SitesPage.Values[0], False);
+    if not SaveStringToFile(Dir + '\sites_dir.txt', #$EF#$BB#$BF + Utf8Encode(SitesPage.Values[0]), False) then
+      RaiseException('Could not save the selected website folder.');
   end;
 end;
 

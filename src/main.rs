@@ -15,6 +15,7 @@ mod error;
 mod git;
 mod hosts;
 mod jobs;
+mod network;
 mod proc;
 mod projects;
 #[cfg(windows)]
@@ -40,7 +41,7 @@ fn main() -> anyhow::Result<()> {
     }
     let background = args.iter().any(|a| a == "--background");
 
-    let cfg = Arc::new(config::Config::from_env());
+    let cfg = Arc::new(config::Config::from_env()?);
     init_logging(&cfg);
 
     // A second instance only opens the dashboard of the running one.

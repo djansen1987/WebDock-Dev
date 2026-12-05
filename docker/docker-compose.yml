@@ -13,6 +13,16 @@ x-php: &php
     - "host.docker.internal:host-gateway"
 
 services:
+  apache:
+    image: httpd:2.4-alpine
+    container_name: ldp-apache
+    restart: unless-stopped
+    command: ["httpd", "-DFOREGROUND", "-f", "/usr/local/apache2/webdock/httpd.conf"]
+    volumes:
+      - ${LDP_DATA_DIR:-../data}/apache:/usr/local/apache2/webdock:ro
+      - ${LDP_SITES_DIR:-../data/sites}:/var/www
+    networks: [ldp]
+
   proxy:
     image: nginx:stable-alpine
     container_name: ldp-proxy

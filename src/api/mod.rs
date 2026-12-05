@@ -34,12 +34,15 @@ pub struct AppState {
 pub fn router(state: AppState) -> Router {
     Router::new()
         .route("/api/status", get(status))
+        .route("/api/network", get(get_network).post(set_network))
+        .route("/api/apache/modules", get(get_apache_modules).post(set_apache_modules))
         .route("/api/jobs/:id", get(get_job))
         .route("/api/projects", get(list_projects).post(create_project))
         .route("/api/projects/:name", delete(delete_project))
         .route("/api/projects/:name/open-folder", post(open_folder))
         .route("/api/projects/:name/vscode", post(open_vscode))
         .route("/api/projects/:name/php", post(set_project_php))
+        .route("/api/projects/:name/location", post(set_project_location))
         .route("/api/projects/:name/database", post(link_project_database))
         .route("/api/projects/:name/git-pull", post(git_pull))
         .route("/api/projects/:name/git-status", get(git_status))
@@ -68,6 +71,7 @@ pub fn router(state: AppState) -> Router {
         .route("/api/hosts/entry/:domain", delete(delete_host))
         .route("/api/hosts/restore", post(restore_hosts))
         .route("/api/certs/install-ca", post(install_ca))
+        .route("/api/certs/share", get(get_cert_share).post(create_cert_share).delete(revoke_cert_share))
         .fallback(static_file)
         .layer(middleware::from_fn(local_guard))
         .with_state(state)
@@ -103,16 +107,16 @@ async fn static_file(uri: Uri) -> Response {
     }
 }
 
-async fn status(State(s): State<AppState>) -> Json<Value> {
+async fn status(State(s): State<AppState>) -> AppResult<Json<Value>> {
     let docker_ok = s.docker.ping().await;
     let containers = if docker_ok { s.docker.status_all().await } else { vec![] };
-    Json(json!({
+    Ok(Json(json!({
         "docker": docker_ok,
         "docker_cli": docker::docker_cli_available(),
-        "infra_ready": docker_ok && containers.iter().filter(|c| c.name == crate::config::PROXY_CONTAINER || c.name == crate::config::DB_CONTAINER).all(|c| c.running),
+        "infra_ready": docker_ok && containers.iter().filter(|c| [crate::config::PROXY_CONTAINER, crate::config::APACHE_CONTAINER, crate::config::DB_CONTAINER].contains(&c.name.as_str())).all(|c| c.running),
         "git_available": crate::git::available(),
         "vscode": crate::proc::vscode().is_some(),
-        "services_down": docker_ok && !containers.iter().filter(|c| [crate::config::PROXY_CONTAINER, crate::config::DB_CONTAINER, crate::config::PMA_CONTAINER].contains(&c.name.as_str())).all(|c| c.running),
+        "services_down": docker_ok && !containers.iter().filter(|c| [crate::config::PROXY_CONTAINER, crate::config::APACHE_CONTAINER, crate::config::DB_CONTAINER, crate::config::PMA_CONTAINER].contains(&c.name.as_str())).all(|c| c.running),
         "containers": containers,
         "mkcert": cert::mkcert_available(),
         "php_versions": PHP_VERSIONS,
@@ -127,8 +131,66 @@ async fn status(State(s): State<AppState>) -> Json<Value> {
             "default_password": std::env::var("LDP_DB_ROOT_PASSWORD").is_err(),
             "phpmyadmin_url": "http://localhost:8080",
         },
-        "bind": docker::bind_address(),
+        "bind": crate::network::bind_address(&s.cfg)?,
+    })))
+}
+
+async fn get_network(State(s): State<AppState>) -> AppResult<Json<Value>> {
+    let bind = crate::network::bind_address(&s.cfg)?;
+    Ok(Json(json!({
+        "enabled": bind != "127.0.0.1",
+        "bind": bind,
+        "supported": cfg!(windows),
+    })))
+}
+
+async fn set_network(State(s): State<AppState>, Json(settings): Json<crate::network::Settings>) -> (StatusCode, Json<Value>) {
+    spawn_job(&s, "Updating LAN access", move |s, log| async move {
+        crate::network::apply(&s.cfg, &s.docker, settings, &log).await
+    })
+}
+
+fn share_response(share: &cert::share::Share) -> AppResult<Value> {
+    Ok(json!({
+        "url": share.url,
+        "expires_at": share.expires_at,
+        "fingerprint": share.fingerprint,
+        "qr": cert::share::qr_data_url(&share.url)?,
     }))
+}
+
+async fn get_cert_share(State(s): State<AppState>) -> AppResult<Response> {
+    let _guard = s.lock.lock().await;
+    let share = cert::share::current(&s.cfg)?.map(|s| share_response(&s)).transpose()?;
+    Ok(([(header::CACHE_CONTROL, "no-store")], Json(json!({ "share": share, "suggested_ip": cert::share::suggested_ip().map(|ip| ip.to_string()) }))).into_response())
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct ShareInput {
+    ip: std::net::Ipv4Addr,
+}
+
+async fn create_cert_share(State(s): State<AppState>, Json(input): Json<ShareInput>) -> AppResult<Response> {
+    let _guard = s.lock.lock().await;
+    let share = cert::share::create(&s.cfg, &s.docker, input.ip).await?;
+    Ok(([(header::CACHE_CONTROL, "no-store")], Json(share_response(&share)?)).into_response())
+}
+
+async fn revoke_cert_share(State(s): State<AppState>) -> AppResult<Json<Value>> {
+    let _guard = s.lock.lock().await;
+    cert::share::revoke(&s.cfg, &s.docker).await?;
+    Ok(Json(json!({ "ok": true })))
+}
+
+async fn get_apache_modules(State(s): State<AppState>) -> AppResult<Json<projects::apache::Modules>> {
+    Ok(Json(projects::apache::load_modules(&s.cfg)?))
+}
+
+async fn set_apache_modules(State(s): State<AppState>, Json(modules): Json<projects::apache::Modules>) -> (StatusCode, Json<Value>) {
+    spawn_job(&s, "Updating Apache modules", move |s, log| async move {
+        projects::set_apache_modules(&s.cfg, &s.docker, &modules, &log).await
+    })
 }
 
 #[derive(Deserialize)]
@@ -379,6 +441,13 @@ async fn set_project_php(State(s): State<AppState>, Path(name): Path<String>, Js
     })
 }
 
+async fn set_project_location(State(s): State<AppState>, Path(name): Path<String>, Json(b): Json<FolderInput>) -> (StatusCode, Json<Value>) {
+    let title = format!("Changing location for \"{name}\"");
+    spawn_job(&s, title, move |s, log| async move {
+        projects::set_location(&s.cfg, &s.docker, &name, &b.path, &log).await
+    })
+}
+
 async fn list_backups(State(s): State<AppState>) -> Json<crate::backup::BackupList> {
     Json(crate::backup::list(&s.cfg))
 }
@@ -440,7 +509,9 @@ async fn delete_project(State(s): State<AppState>, Path(name): Path<String>) -> 
 async fn open_folder(State(s): State<AppState>, Path(name): Path<String>) -> AppResult<Json<Value>> {
     let p = projects::load(&s.cfg)?.into_iter().find(|p| p.name == name).ok_or_else(|| AppError::NotFound("project not found".into()))?;
     let dir = projects::site_path(&s.cfg, &p);
-    std::fs::create_dir_all(&dir)?;
+    if !dir.is_dir() {
+        return Err(AppError::NotFound("project folder not found".into()));
+    }
     crate::proc::open_folder(&dir);
     Ok(Json(json!({ "ok": true })))
 }

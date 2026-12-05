@@ -1,6 +1,6 @@
 [package]
 name = "webdock-dev"
-version = "0.1.0"
+version = "0.1.3"
 edition = "2021"
 description = "WebDock Dev: lightweight local PHP development portal (Docker, hosts-file, SSL) in a single binary"
 
@@ -15,6 +15,13 @@ rcgen = "0.13"
 serde = { version = "1", features = ["derive"] }
 serde_json = "1"
 anyhow = "1"
+base64 = "0.22"
+getrandom = "0.4"
+md5 = "0.7"
+pem = "3"
+qrcode = { version = "0.14", default-features = false, features = ["svg"] }
+sha2 = "0.11"
+x509-parser = "0.18"
 thiserror = "1"
 tracing = "0.1"
 tracing-subscriber = { version = "0.3", features = ["env-filter"] }
@@ -25,9 +32,13 @@ ureq = { version = "2", features = ["json"] }
 tray-icon = "0.19"
 tao = "0.30"
 winreg = "0.52"
+windows-sys = { version = "0.61", features = ["Win32_Globalization"] }
 
 [build-dependencies]
 embed-resource = "2"
+
+[dev-dependencies]
+quircs = "0.10"
 
 [profile.release]
 lto = true

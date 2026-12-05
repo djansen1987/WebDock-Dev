@@ -28,6 +28,8 @@ struct Bundle {
     projects: Vec<Project>,
     /// Certificate files by file name (PEM text).
     certs: BTreeMap<String, String>,
+    #[serde(default)]
+    apache_modules: Option<projects::apache::Modules>,
 }
 
 #[derive(Debug, Serialize)]
@@ -139,7 +141,7 @@ fn snapshot(cfg: &Config) -> AppResult<Bundle> {
             }
         }
     }
-    Ok(Bundle { version: 1, created_at: now_secs(), projects, certs })
+    Ok(Bundle { version: 1, created_at: now_secs(), projects, certs, apache_modules: Some(projects::apache::load_modules(cfg)?) })
 }
 
 pub fn create(cfg: &Config, log: &JobLog) -> AppResult<String> {
@@ -189,6 +191,9 @@ pub async fn restore(cfg: &Config, docker: &DockerClient, name: &str, log: &JobL
         std::fs::write(cfg.certs_dir().join(file), content)?;
     }
     projects::save(cfg, &bundle.projects)?;
+    if let Some(modules) = &bundle.apache_modules {
+        projects::apache::save_modules(cfg, modules)?;
+    }
 
     log.push("Updating the hosts file (Windows may ask for administrator permission)...");
     let remove: Vec<String> = current.iter().map(|p| p.domain.clone()).collect();

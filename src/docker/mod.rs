@@ -1,6 +1,6 @@
 //! Docker Engine integration through `bollard` (unix socket / Windows named pipe).
 
-use crate::config::{managed_containers, Config, DB_CONTAINER, PMA_CONTAINER, PROXY_CONTAINER};
+use crate::config::{managed_containers, Config, APACHE_CONTAINER, DB_CONTAINER, PMA_CONTAINER, PROXY_CONTAINER};
 use crate::error::{AppError, AppResult};
 use crate::jobs::JobLog;
 use anyhow::{Context, Result};
@@ -54,6 +54,13 @@ impl DockerClient {
         self.docker.ping().await.is_ok()
     }
 
+    pub async fn ensure_available(&self) -> AppResult<()> {
+        if !self.ping().await {
+            return Err(AppError::BadRequest("Docker is not running. Start Docker Desktop and try again.".into()));
+        }
+        Ok(())
+    }
+
     /// Only containers managed by this portal may be touched.
     pub fn check_managed(name: &str) -> AppResult<()> {
         if managed_containers().iter().any(|c| c == name) {
@@ -93,6 +100,21 @@ impl DockerClient {
             v.push(self.status(&n).await);
         }
         v
+    }
+
+    pub async fn proxy_network_state(&self, cfg: &Config) -> Result<Option<(bool, bool)>> {
+        let info = match self.docker.inspect_container(PROXY_CONTAINER, None::<InspectContainerOptions>).await {
+            Ok(info) => info,
+            Err(bollard::errors::Error::DockerResponseServerError { status_code: 404, .. }) => return Ok(None),
+            Err(e) => return Err(e.into()),
+        };
+        let running = info.state.and_then(|s| s.running).unwrap_or(false);
+        let want = crate::network::bind_address(cfg)?;
+        let bindings = info.host_config.and_then(|h| h.port_bindings).unwrap_or_default();
+        let matches = ["80/tcp", "443/tcp"].iter().all(|p| {
+            bindings.get(*p).and_then(|b| b.as_ref()).is_some_and(|v| !v.is_empty() && v.iter().all(|b| b.host_ip.as_deref() == Some(want.as_str())))
+        });
+        Ok(Some((running, matches)))
     }
 
     pub async fn act(&self, name: &str, action: Action) -> AppResult<()> {
@@ -163,6 +185,18 @@ impl DockerClient {
         Ok(())
     }
 
+    pub async fn reload_apache(&self) -> Result<()> {
+        let (code, out) = self.exec(APACHE_CONTAINER, vec!["httpd", "-t", "-f", "/usr/local/apache2/webdock/httpd.conf"]).await?;
+        if code != 0 {
+            anyhow::bail!("Apache configuration test failed: {out}");
+        }
+        let (code, out) = self.exec(APACHE_CONTAINER, vec!["httpd", "-k", "graceful", "-f", "/usr/local/apache2/webdock/httpd.conf"]).await?;
+        if code != 0 {
+            anyhow::bail!("Apache reload failed: {out}");
+        }
+        Ok(())
+    }
+
     /// Waits until MariaDB accepts connections (it needs several seconds on first start).
     pub async fn wait_for_database(&self, log: &JobLog) -> Result<()> {
         let script = "mariadb-admin ping -uroot -p\"$MARIADB_ROOT_PASSWORD\" --silent";
@@ -191,15 +225,15 @@ impl DockerClient {
     }
 
     /// True when the proxy publishes its ports on the interface currently configured.
-    async fn proxy_bind_current(&self) -> bool {
-        let want = bind_address();
+    async fn proxy_bind_current(&self, cfg: &Config) -> Result<bool> {
+        let want = crate::network::bind_address(cfg)?;
         let Ok(info) = self.docker.inspect_container(PROXY_CONTAINER, None::<InspectContainerOptions>).await else {
-            return false;
+            return Ok(false);
         };
         let bindings = info.host_config.and_then(|h| h.port_bindings).unwrap_or_default();
-        ["80/tcp", "443/tcp"].iter().all(|p| {
+        Ok(["80/tcp", "443/tcp"].iter().all(|p| {
             bindings.get(*p).and_then(|b| b.as_ref()).map_or(false, |v| v.iter().all(|b| b.host_ip.as_deref() == Some(want.as_str())))
-        })
+        }))
     }
 
     async fn has_env(&self, name: &str, entry: &str) -> bool {
@@ -290,12 +324,27 @@ impl DockerClient {
         let norm = |s: &str| s.replace('\\', "/").trim_end_matches('/').to_ascii_lowercase();
         expected.iter().all(|(dest, src)| {
             mounts.iter().any(|m| m.destination.as_deref() == Some(*dest) && m.source.as_deref().map(norm) == Some(norm(src)))
-        })
+        }) && mounts.iter().filter_map(|m| m.destination.as_deref()).filter(|d| d.starts_with("/ext/"))
+            .all(|dest| expected.iter().any(|(wanted, _)| *wanted == dest))
     }
 
     /// Makes sure Docker is reachable and the base services (proxy, MariaDB, phpMyAdmin) exist and run.
     pub async fn ensure_infra(&self, cfg: &Config, log: &JobLog) -> AppResult<()> {
         self.ensure_docker(log).await?;
+        let projects = crate::projects::load(cfg)?;
+        let modules = crate::projects::apache::load_modules(cfg)?;
+        crate::projects::apache::write(cfg, &projects, &modules)?;
+        let custom = crate::projects::custom_mounts(cfg);
+        let mut apache_expected = vec![
+            ("/var/www", cfg.sites_dir.to_string_lossy().to_string()),
+            ("/usr/local/apache2/webdock", cfg.data_dir.join("apache").to_string_lossy().to_string()),
+        ];
+        apache_expected.extend(custom.iter().map(|(dest, src)| (dest.as_str(), src.clone())));
+        if !self.status(APACHE_CONTAINER).await.running || !self.mounts_current(APACHE_CONTAINER, &apache_expected).await {
+            log.push("==> Starting Apache site server");
+            compose_up(cfg, &["apache"], log).await?;
+        }
+        self.reload_apache().await?;
         let running = self.status(PROXY_CONTAINER).await.running
             && self.status(DB_CONTAINER).await.running
             && self.status(PMA_CONTAINER).await.running;
@@ -304,11 +353,10 @@ impl DockerClient {
             ("/etc/nginx/certs", cfg.certs_dir().to_string_lossy().to_string()),
             ("/etc/nginx/conf.d", cfg.nginx_conf_dir().to_string_lossy().to_string()),
         ];
-        let custom = crate::projects::custom_mounts(cfg);
         expected.extend(custom.iter().map(|(dest, src)| (dest.as_str(), src.clone())));
         let current = running
             && self.mounts_current(PROXY_CONTAINER, &expected).await
-            && self.proxy_bind_current().await
+            && self.proxy_bind_current(cfg).await?
             && self.has_env(PMA_CONTAINER, "PMA_USER=root").await;
         if current {
             log.push("Base services are already running.");
@@ -320,6 +368,7 @@ impl DockerClient {
             log.push("The first run downloads images and can take several minutes.");
             compose_up(cfg, &["proxy", "mariadb", "phpmyadmin"], log).await?;
         }
+        crate::projects::migrate_proxy(cfg, self, &projects, log).await?;
         Ok(())
     }
 
@@ -369,12 +418,6 @@ fn human_size(b: u64) -> String {
     }
 }
 
-/// Interface the proxy publishes ports 80/443 on. Loopback by default so sites are not exposed to the LAN;
-/// set `LDP_BIND=0.0.0.0` to share them.
-pub fn bind_address() -> String {
-    std::env::var("LDP_BIND").ok().filter(|b| !b.trim().is_empty()).unwrap_or_else(|| "127.0.0.1".into())
-}
-
 /// Runs a plain `docker <args>` command; returns trimmed stdout, or None on failure/timeout.
 pub async fn docker_cli(args: &[&str], timeout_secs: u64) -> Option<String> {
     let mut cmd = tokio::process::Command::new("docker");
@@ -415,7 +458,7 @@ fn write_override(cfg: &Config, dir: &Path) -> Result<std::path::PathBuf> {
         yml.push_str("services: {}\n");
     } else {
         yml.push_str("services:\n");
-        let mut services = vec!["proxy".to_string()];
+        let mut services = vec!["proxy".to_string(), "apache".to_string()];
         services.extend(crate::config::PHP_VERSIONS.iter().map(|v| format!("php{}", v.replace('.', ""))));
         for svc in services {
             yml.push_str(&format!("  {svc}:\n    volumes:\n"));
@@ -464,7 +507,7 @@ pub async fn compose(cfg: &Config, args: &[&str], log: &JobLog) -> Result<()> {
         .args(args)
         .env("LDP_DATA_DIR", norm(&cfg.data_dir))
         .env("LDP_SITES_DIR", norm(&cfg.sites_dir))
-        .env("LDP_BIND", bind_address())
+        .env("LDP_BIND", crate::network::bind_address(cfg)?)
         .stdin(Stdio::null())
         .stdout(Stdio::piped())
         .stderr(Stdio::piped());

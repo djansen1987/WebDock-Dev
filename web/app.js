@@ -198,6 +198,8 @@ function gitBadges(g) {
 
 let gitProject = null;
 let gitFiles = [];
+let siteProject = null;
+let dashboardStatus = null;
 
 const gitCode = (f) => (f.index === '?' ? 'U' : f.worktree !== ' ' ? f.worktree : f.index);
 
@@ -231,13 +233,32 @@ async function loadGit() {
   }
 }
 
-function openGit(name) {
-  gitProject = name;
-  $('git-project').textContent = name;
+function showSiteTab(tab) {
+  $('site-details').classList.toggle('hidden', tab !== 'details');
+  $('site-git').classList.toggle('hidden', tab !== 'git');
+  $('site-tab-details').setAttribute('aria-selected', String(tab === 'details'));
+  $('site-tab-git').setAttribute('aria-selected', String(tab === 'git'));
+  if (tab === 'git' && siteProject.git) loadGit();
+}
+
+async function openSite(name) {
+  const p = (await api('/projects')).find((item) => item.name === name);
+  if (!p) throw new Error('Project not found.');
+  siteProject = p;
+  gitProject = p.name;
+  $('git-project').textContent = p.name;
   $('git-files').innerHTML = '';
   $('git-message').value = '';
+  $('git-summary').textContent = '';
+  $('git-error').classList.add('hidden');
+  $('git-unavailable').classList.toggle('hidden', !!p.git);
+  $('git-controls').classList.toggle('hidden', !p.git);
+  const info = [['Domain', p.domain], ['URL', p.url], ['Status', p.enabled ? 'Running' : 'Stopped'], ['SSL', p.ssl ? (p.ssl_ready ? 'Active' : 'Certificate missing') : 'Off'], ['Database', p.db_name || 'Not linked'], ['Document root', p.web_root]];
+  $('site-info').innerHTML = info.map(([key, value]) => `<dt class="text-slate-400">${esc(key)}</dt><dd class="break-all">${esc(value)}</dd>`).join('');
+  $('site-location').value = p.path;
+  $('site-php').innerHTML = dashboardStatus.php_versions.map((v) => `<option value="${esc(v)}" ${v === p.php_version ? 'selected' : ''}>${esc(v)}${phpNote(dashboardStatus, v)}</option>`).join('');
+  showSiteTab('details');
   $('gitdialog').showModal();
-  loadGit();
 }
 
 // The progress overlay sits below a modal dialog, so close the panel before running a job.
@@ -259,6 +280,37 @@ function gitCommit(push) {
 }
 
 $('git-close').onclick = () => $('gitdialog').close();
+$('site-tab-details').onclick = () => showSiteTab('details');
+$('site-tab-git').onclick = () => showSiteTab('git');
+$('site-php').onchange = (ev) => {
+  const name = siteProject.name;
+  $('gitdialog').close();
+  runJob(`Switching "${name}" to PHP ${ev.target.value}`, `/projects/${encodeURIComponent(name)}/php`, { method: 'POST', body: { php_version: ev.target.value } });
+};
+$('site-location-browse').onclick = async () => {
+  try {
+    const r = await api('/pick-folder', { method: 'POST' });
+    if (r.path) $('site-location').value = r.path;
+  } catch (e) { alert(e.message); }
+};
+$('site-location-form').onsubmit = (ev) => {
+  ev.preventDefault();
+  const name = siteProject.name;
+  const path = $('site-location').value.trim();
+  $('gitdialog').close();
+  runJob(`Changing location for "${name}"`, `/projects/${encodeURIComponent(name)}/location`, { method: 'POST', body: { path } });
+};
+$('site-database').onclick = () => {
+  const name = siteProject.name;
+  $('gitdialog').close();
+  openLinkDb(name).catch((e) => alert(e.message));
+};
+$('site-delete').onclick = () => {
+  const name = siteProject.name;
+  if (!confirm(`Delete project "${name}" (hosts entry, certificate and vhost)? Site files are kept.`)) return;
+  $('gitdialog').close();
+  runJob(`Deleting project "${name}"`, `/projects/${encodeURIComponent(name)}`, { method: 'DELETE' });
+};
 $('git-refresh').onclick = loadGit;
 $('git-fetch').onclick = () => gitJob('Git fetch', 'git-fetch');
 $('git-pull').onclick = () => gitJob('Git pull', 'git-pull');
@@ -275,6 +327,8 @@ function badge(on, yes, no) {
 async function refresh() {
   try {
     const [st, projects, hosts] = await Promise.all([api('/status'), api('/projects'), api('/hosts').catch(() => null)]);
+    dashboardStatus = st;
+    updateWizardDestination();
 
     const setup = $('setup');
     if (!st.docker_cli) {
@@ -282,7 +336,7 @@ async function refresh() {
     } else if (!st.docker) {
       setup.innerHTML = '<b>Docker Desktop is not running.</b> Start Docker Desktop and wait until it reports "running"; this page updates automatically.';
     } else if (!st.infra_ready) {
-      setup.innerHTML = '<b>Almost ready:</b> the base services (proxy, MariaDB, phpMyAdmin) are not running yet. Click "Start services" (the first run downloads images and can take several minutes) or simply create a project, which starts everything automatically.';
+      setup.innerHTML = '<b>Almost ready:</b> the base services (proxy, Apache, MariaDB, phpMyAdmin) are not running yet. Click "Start services" to start or upgrade them (the first run downloads images and can take several minutes).';
     }
     setup.classList.toggle('hidden', st.docker_cli && st.docker && st.infra_ready);
 
@@ -297,21 +351,18 @@ async function refresh() {
     // Do not rebuild the table while the user is picking a PHP version.
     if (!document.activeElement?.matches?.('select[data-php]')) $('projects').innerHTML = projects.length ? projects.map((p) => `
       <tr class="border-t border-slate-700">
-        <td class="p-3 font-medium">${esc(p.name)}<div class="max-w-xs truncate font-mono text-xs font-normal text-slate-400" title="${esc(p.web_root)}">${esc(p.path)}</div>${p.git ? `<div class="max-w-xs truncate text-xs font-normal text-slate-400" title="${esc(p.git.remote || '')}">${icon('branch')} ${esc(p.git.branch || 'detached')}${p.git.remote ? ' · ' + esc(p.git.remote) : ''}</div>` : ''}${p.custom_path ? '<div class="text-xs font-normal text-slate-500">Custom folder (not copied)</div>' : ''}${p.db_name ? `<div class="text-xs font-normal text-slate-400">DB: ${esc(p.db_name)}</div>` : ''}${p.git ? gitBadges(p.git) : ''}</td>
+        <td class="p-3 font-medium"><button type="button" data-p="${esc(p.name)}" data-a="details" class="text-sky-400 hover:underline">${esc(p.name)}</button><div class="max-w-xs truncate font-mono text-xs font-normal text-slate-400" title="${esc(p.web_root)}">${esc(p.path)}</div>${p.git ? `<div class="max-w-xs truncate text-xs font-normal text-slate-400" title="${esc(p.git.remote || '')}">${icon('branch')} ${esc(p.git.branch || 'detached')}${p.git.remote ? ' · ' + esc(p.git.remote) : ''}</div>` : ''}${p.custom_path ? '<div class="text-xs font-normal text-slate-500">Custom folder (not copied)</div>' : ''}${p.db_name ? `<div class="text-xs font-normal text-slate-400">DB: ${esc(p.db_name)}</div>` : ''}${p.git ? gitBadges(p.git) : ''}</td>
         <td class="p-3"><a class="text-sky-400 hover:underline" target="_blank" href="${esc(p.url)}">${esc(p.domain)}</a></td>
-        <td class="p-3"><select data-php="${esc(p.name)}" title="Change PHP version" class="rounded bg-slate-900 px-1 py-0.5 ring-1 ring-slate-600">${st.php_versions.map((v) => `<option value="${esc(v)}" ${v === p.php_version ? 'selected' : ''}>${esc(v)}${phpNote(st, v)}</option>`).join('')}</select></td>
+        <td class="p-3">${esc(p.php_version)}</td>
         <td class="p-3">${p.ssl ? badge(p.ssl_ready, 'active', 'missing') : badge(false, '', 'off')}</td>
         <td class="p-3">${badge(p.enabled, 'running', 'stopped')}</td>
         <td class="whitespace-nowrap p-3 text-right">
           ${ilink(p.url, 'globe', 'Open site', 'info')}
           ${ibtn(`data-p="${esc(p.name)}" data-a="folder"`, 'folder', 'Open folder')}
           ${st.vscode ? ibtn(`data-p="${esc(p.name)}" data-a="vscode"`, 'code', 'Edit in VS Code', 'info') : ''}
-          ${p.git ? ibtn(`data-p="${esc(p.name)}" data-a="git"`, 'branch', 'Git: changes, commit, push, pull', 'info') : ''}
-          ${ibtn(`data-p="${esc(p.name)}" data-a="dbl"`, 'database', p.db_name ? 'Database / import SQL' : 'Create & link database', 'info')}
           ${p.enabled
             ? ibtn(`data-p="${esc(p.name)}" data-a="restart"`, 'restart', 'Restart', 'warn') + ibtn(`data-p="${esc(p.name)}" data-a="stop"`, 'stop', 'Stop', 'bad')
             : ibtn(`data-p="${esc(p.name)}" data-a="start"`, 'play', 'Start', 'good')}
-          ${ibtn(`data-p="${esc(p.name)}" data-a="delete"`, 'trash', 'Delete project', 'bad')}
         </td>
       </tr>`).join('') : '<tr><td colspan="6" class="p-6 text-center text-slate-400">No projects yet. Click "New project".</td></tr>';
 
@@ -354,6 +405,100 @@ async function refresh() {
 
 let promptShown = false;
 
+async function loadNetworkSettings() {
+  try {
+    const settings = await api('/network');
+    $('network-enabled').checked = settings.enabled;
+    $('network-enabled').disabled = !settings.supported;
+    $('network-form').querySelector('button').disabled = !settings.supported;
+    $('network-status').textContent = settings.supported ? `Current configured binding: ${settings.bind}` : 'Automatic firewall management is available on Windows only.';
+    $('network-error').classList.add('hidden');
+  } catch (e) {
+    $('network-error').textContent = e.message;
+    $('network-error').classList.remove('hidden');
+  }
+}
+$('network-form').onsubmit = (ev) => {
+  ev.preventDefault();
+  const enabled = $('network-enabled').checked;
+  if (enabled && !confirm('Allow devices on your local network to reach your development websites? Website data may be exposed.')) return;
+  runJob('Updating LAN access', '/network', { method: 'POST', body: { enabled } }).then(async () => {
+    await loadNetworkSettings();
+    await loadCertShare();
+  });
+};
+loadNetworkSettings();
+
+let certShareTimer = null;
+function renderCertShare(share) {
+  clearTimeout(certShareTimer);
+  $('cert-share-result').classList.toggle('hidden', !share);
+  if (!share) return;
+  $('cert-share-qr').src = share.qr;
+  $('cert-share-url').textContent = share.url;
+  $('cert-share-url').href = share.url;
+  $('cert-share-fingerprint').textContent = share.fingerprint;
+  $('cert-share-expires').textContent = `Expires: ${new Date(share.expires_at * 1000).toLocaleString()}`;
+  certShareTimer = setTimeout(() => {
+    renderCertShare(null);
+    $('cert-share-error').textContent = 'The certificate link has expired. Create a new link if needed.';
+    $('cert-share-error').classList.remove('hidden');
+  }, Math.max(0, share.expires_at * 1000 - Date.now()));
+}
+async function loadCertShare() {
+  try {
+    const data = await api('/certs/share');
+    if (!$('cert-share-ip').value && data.suggested_ip) $('cert-share-ip').value = data.suggested_ip;
+    renderCertShare(data.share);
+  } catch (e) {
+    $('cert-share-error').textContent = e.message;
+    $('cert-share-error').classList.remove('hidden');
+  }
+}
+$('cert-share-form').onsubmit = async (ev) => {
+  ev.preventDefault();
+  $('cert-share-create').disabled = true;
+  $('cert-share-error').classList.add('hidden');
+  try {
+    const share = await api('/certs/share', { method: 'POST', body: { ip: $('cert-share-ip').value.trim() } });
+    renderCertShare(share);
+  } catch (e) {
+    $('cert-share-error').textContent = e.message;
+    $('cert-share-error').classList.remove('hidden');
+    await loadCertShare();
+  } finally { $('cert-share-create').disabled = false; }
+};
+$('cert-share-revoke').onclick = async () => {
+  $('cert-share-revoke').disabled = true;
+  $('cert-share-error').classList.add('hidden');
+  try {
+    await api('/certs/share', { method: 'DELETE' });
+    renderCertShare(null);
+  } catch (e) {
+    $('cert-share-error').textContent = e.message;
+    $('cert-share-error').classList.remove('hidden');
+  } finally { $('cert-share-revoke').disabled = false; }
+};
+loadCertShare();
+
+async function loadApacheModules() {
+  try {
+    const modules = await api('/apache/modules');
+    for (const [name, value] of Object.entries(modules)) $('apache-modules').elements[name].checked = value;
+    $('apache-modules-error').classList.add('hidden');
+  } catch (e) {
+    $('apache-modules-error').textContent = e.message;
+    $('apache-modules-error').classList.remove('hidden');
+  }
+}
+$('apache-modules').onsubmit = (ev) => {
+  ev.preventDefault();
+  const form = ev.target;
+  const body = Object.fromEntries(['rewrite', 'headers', 'expires', 'deflate', 'include'].map((name) => [name, form.elements[name].checked]));
+  runJob('Updating Apache modules', '/apache/modules', { method: 'POST', body }).then(loadApacheModules);
+};
+loadApacheModules();
+
 function renderBackups(list) {
   if (!list) return;
   const last = list.last_backup_at;
@@ -372,7 +517,7 @@ function renderBackups(list) {
     </tr>`).join('') : '<tr><td colspan="5" class="p-6 text-center text-slate-400">No backups yet.</td></tr>';
 
   const snooze = Number(localStorage.getItem('ldp-backup-snooze-until') || 0);
-  if (list.due && !promptShown && Date.now() > snooze && !overlay.busy) {
+  if (list.due && !promptShown && Date.now() > snooze && !overlay.busy && !document.querySelector('dialog[open]')) {
     promptShown = true;
     $('backup-prompt-text').textContent = last
       ? `Your newest backup is from ${new Date(last * 1000).toLocaleDateString()}, more than a month ago. Create a fresh one now?`
@@ -544,8 +689,7 @@ document.addEventListener('click', (ev) => {
     const n = b.dataset.p;
     if (a === 'folder') return api(`/projects/${n}/open-folder`, { method: 'POST' }).catch((e) => alert(e.message));
     if (a === 'vscode') return api(`/projects/${n}/vscode`, { method: 'POST' }).catch((e) => alert(e.message));
-    if (a === 'dbl') return openLinkDb(n).catch((e) => alert(e.message));
-    if (a === 'git') return openGit(n);
+    if (a === 'details') return openSite(n).catch((e) => alert(e.message));
     if (a === 'delete') {
       if (!confirm(`Delete project "${n}" (hosts entry, certificate and vhost)? Site files are kept.`)) return;
       runJob(`Deleting project "${n}"`, `/projects/${n}`, { method: 'DELETE' });
@@ -584,10 +728,18 @@ function setSource(src) {
   wf.elements.git_url.required = src === 'git';
   wf.elements.folder.required = src === 'folder';
   nameTouched = false;
+  updateWizardDestination();
 }
 wf.querySelectorAll('input[name=source]').forEach((r) => { r.onchange = () => setSource(r.value); });
-wf.elements.name.oninput = () => { nameTouched = true; };
-wf.elements.git_url.oninput = (ev) => { if (!nameTouched) wf.elements.name.value = nameFromUrl(ev.target.value); };
+function updateWizardDestination() {
+  const el = $('wizard-destination');
+  if (!dashboardStatus || wf.elements.source.value === 'folder') { el.textContent = ''; return; }
+  const base = dashboardStatus.sites_dir.replace(/[\\\/]+$/, '');
+  const separator = base.includes('\\') ? '\\' : '/';
+  el.textContent = `Project folder: ${base}${separator}${wf.elements.name.value || '<project-name>'}`;
+}
+wf.elements.name.oninput = () => { nameTouched = true; updateWizardDestination(); };
+wf.elements.git_url.oninput = (ev) => { if (!nameTouched) wf.elements.name.value = nameFromUrl(ev.target.value); updateWizardDestination(); };
 api('/status').then((st) => $('git-missing').classList.toggle('hidden', st.git_available !== false)).catch(() => {});
 
 async function inspectFolder() {
